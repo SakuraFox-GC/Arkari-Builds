@@ -31,6 +31,7 @@ INPUTS = ("0", "1", "2", "7", "19", "44", "97", "256")
 DECOY = re.compile(r'^define\b[^\n]*@"?(__arkari_bla_decoy_[^"(\s]+)', re.M)
 MBA = re.compile(r"^\s*%[^\n]*=[^\n]*!arkari\.bla\.mba\s+!", re.M)
 OPAQUE = re.compile(r"^\s*br i1\b[^\n]*!arkari\.bla\.opaque\s+!", re.M)
+META = re.compile(r'^@"?__arkari_bla_meta_[^"\s=]+"?\s*=', re.M)
 
 
 def require(condition: bool, message: str) -> None:
@@ -71,6 +72,65 @@ class COFF:
                             "BLA anchor was emitted as discardable COMDAT data")
                     self.anchors.add(name)
             index += 1 + data[offset + 17]
+
+
+class PDB:
+    def __init__(self, path: Path):
+        data = path.read_bytes()
+        require(data[:32] == b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0", "Missing real MSF 7 PDB")
+        require(b"ARKBLA01" not in data, "PDB still contains the old BLA manifest magic")
+        block_size, _, blocks, directory_size, _, block_map = struct.unpack_from("<6I", data, 32)
+        require(block_size >= 512 and block_size & (block_size - 1) == 0 and
+                blocks * block_size <= len(data), "Invalid PDB block geometry")
+
+        def block(number: int) -> bytes:
+            require(number < blocks, "PDB references an invalid block")
+            return data[number * block_size:(number + 1) * block_size]
+
+        directory_blocks = (directory_size + block_size - 1) // block_size
+        require(directory_blocks * 4 <= block_size, "Test PDB directory exceeds one block map")
+        indices = struct.unpack_from("<" + "I" * directory_blocks, block(block_map))
+        directory = b"".join(block(index) for index in indices)[:directory_size]
+        streams = struct.unpack_from("<I", directory)[0]
+        require(streams >= 2 and (streams + 1) * 4 <= len(directory), "PDB is missing its information stream")
+        sizes = struct.unpack_from("<" + "I" * streams, directory, 4)
+        cursor = 4 + streams * 4
+        self.streams = []
+        for length in sizes:
+            count = 0 if length == 0xFFFFFFFF else (length + block_size - 1) // block_size
+            indices = struct.unpack_from("<" + "I" * count, directory, cursor)
+            cursor += count * 4
+            self.streams.append(b"".join(block(number) for number in indices)[:length])
+        self.info = self.streams[1]
+        require(len(self.info) >= 28, "Truncated PDB information stream")
+
+    def named_stream(self, name: str) -> bytes | None:
+        strings_size = struct.unpack_from("<I", self.info, 28)[0]
+        strings = self.info[32:32 + strings_size]
+        cursor = 32 + strings_size
+        size, capacity = struct.unpack_from("<II", self.info, cursor)
+        cursor += 8
+        require(size <= capacity, "Invalid PDB named stream hash table")
+        bitmaps = []
+        for _ in range(2):
+            words = struct.unpack_from("<I", self.info, cursor)[0]
+            cursor += 4
+            bitmap = struct.unpack_from("<" + "I" * words, self.info, cursor)
+            cursor += 4 * words
+            bitmaps.append(bitmap)
+        present, deleted = bitmaps
+        require(sum(word.bit_count() for word in present) == size, "Invalid named stream presence bitmap")
+        require(not any(a & b for a, b in zip(present, deleted)), "Overlapping named stream hash bitmaps")
+        result = None
+        for _ in range(size):
+            offset, index = struct.unpack_from("<II", self.info, cursor)
+            cursor += 8
+            require(offset < len(strings) and index < len(self.streams), "Invalid PDB named stream entry")
+            end = strings.index(b"\0", offset)
+            if strings[offset:end].decode("utf-8") == name:
+                require(result is None, "Duplicate PDB named stream")
+                result = self.streams[index]
+        return result
 
 
 class PE:
@@ -142,59 +202,34 @@ class PE:
             records.append((record[4:20], struct.unpack_from("<I", record, 20)[0]))
         require(len(records) == 1, "Expected exactly one real CodeView identity")
 
-        # MSF 7 stream 1 is the PDB information stream. Match its actual GUID
-        # and age to the PE, rather than accepting any RSDS-looking byte string.
-        data = pdb_path.read_bytes()
-        require(data[:32] == b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0", "Missing real MSF 7 PDB")
-        block_size, _, blocks, directory_size, _, block_map = struct.unpack_from("<6I", data, 32)
-        require(block_size >= 512 and block_size & (block_size - 1) == 0 and
-                blocks * block_size <= len(data), "Invalid PDB block geometry")
-
-        def block(number: int) -> bytes:
-            require(number < blocks, "PDB references an invalid block")
-            return data[number * block_size:(number + 1) * block_size]
-
-        directory_blocks = (directory_size + block_size - 1) // block_size
-        require(directory_blocks * 4 <= block_size, "Test PDB directory exceeds one block map")
-        indices = struct.unpack_from("<" + "I" * directory_blocks, block(block_map))
-        directory = b"".join(block(index) for index in indices)[:directory_size]
-        streams = struct.unpack_from("<I", directory)[0]
-        require(streams >= 2 and (streams + 1) * 4 <= len(directory), "PDB is missing its information stream")
-        sizes = struct.unpack_from("<" + "I" * streams, directory, 4)
-        cursor = 4 + streams * 4
-        info = b""
-        for index, length in enumerate(sizes):
-            count = 0 if length == 0xFFFFFFFF else (length + block_size - 1) // block_size
-            indices = struct.unpack_from("<" + "I" * count, directory, cursor)
-            cursor += count * 4
-            if index == 1:
-                info = b"".join(block(number) for number in indices)[:length]
-                break
-        require(len(info) >= 28, "Truncated PDB information stream")
+        # 用真实 PDB 信息流核对 GUID/age，不接受伪 RSDS 字节作为配对证据。
+        info = PDB(pdb_path).info
         identity = (info[12:28], struct.unpack_from("<I", info, 8)[0])
         require(identity == records[0], "PE CodeView identity does not match the real PDB")
         return {"guid_bytes": identity[0].hex(), "age": identity[1], "path": expected_path}
 
     def manifest(self, expected: int | None, arch: str, *, decoys: int | None = None,
                  metadata: bool | int | None = None) -> bytes | None:
-        sections = [s for s in self.sections if s["name"] == ".enclave"]
+        require(not any(s["name"] == ".enclave" for s in self.sections),
+                f"BLA added a dedicated PE section: {self.path}")
+        for marker in (b"ARKBLA01", b"ARKARI-BLA-META-v1", b"__arkari_bla_", SEED.encode()[:16]):
+            require(marker not in self.data, f"PE contains BLA audit data or raw seed: {marker!r}")
+        pdb_path = self.path.with_suffix(".pdb")
+        data = PDB(pdb_path).named_stream("/arkari/bla") if pdb_path.is_file() else None
         if expected is None:
-            require(not sections, f"Disabled PE protection emitted .enclave: {self.path}")
+            require(data is None, f"Disabled BLA linker option emitted a PDB audit stream: {self.path}")
             return None
-        require(len(sections) == 1, f"Expected one .enclave section: {self.path}")
-        section = sections[0]
-        require(section["flags"] == 0x40000040, f".enclave is not read-only initialized data: {self.path}")
-        require(self.dll_characteristics & 0x140 == 0x140, "PE protection disabled ASLR or NX compatibility")
-        data = self.data[section["raw"]:section["raw"] + section["raw_size"]]
-        require(data[:8] == b"ARKBLA01", f"Invalid BLA manifest magic: {self.path}")
-        version, header, record_size, records, object_size, objects, level, machine = struct.unpack_from("<8I", data, 8)
-        require((version, header, record_size, object_size) == (1, 80, 128, 32), "Invalid BLA manifest layout")
+        require(data is not None, f"Missing BLA PDB audit stream: {self.path}")
+        require(self.dll_characteristics & 0x140 == 0x140, "BLA disabled ASLR or NX compatibility")
+        require(len(data) >= 72, f"Truncated BLA PDB manifest: {self.path}")
+        version, header, record_size, records, object_size, objects, level, machine = struct.unpack_from("<8I", data)
+        require((version, header, record_size, object_size) == (2, 72, 128, 32), "Invalid BLA manifest layout")
         require(level == expected and records == 2 * (expected + 1), "Incorrect BLA PE strength/record count")
         require(machine == MACHINES[arch], f"BLA manifest target mismatch: {machine:#x}")
-        record_offset, object_offset = struct.unpack_from("<II", data, 72)
-        require(record_offset == 80 and object_offset == 80 + records * 128, "Invalid BLA manifest offsets")
+        record_offset, object_offset = struct.unpack_from("<II", data, 64)
+        require(record_offset == 72 and object_offset == 72 + records * 128, "Invalid BLA manifest offsets")
         end = object_offset + objects * 32
-        require(end <= section["virtual_size"] and end <= len(data), "Truncated BLA manifest")
+        require(end == len(data), "Invalid BLA PDB manifest size")
         kinds = {1: 0, 2: 0, 3: 0}
         entries = []
         for i in range(objects):
@@ -206,7 +241,8 @@ class PE:
                 require(target["flags"] & 0x20000000, "BLA decoy does not point to executable code")
             if kind == 2:
                 start = self.offset(rva)
-                require(self.data[start:start + 19] == b"ARKARI-BLA-META-v1\0", "BLA metadata index points to the wrong payload")
+                require(self.data[start:start + len(b"C:\\workspace\\shadow-control\\route_")] ==
+                        b"C:\\workspace\\shadow-control\\route_", "BLA metadata index points to the wrong payload")
             kinds[kind] += 1
             entries.append((rva, size))
         for i in range(records):
@@ -233,7 +269,7 @@ class PE:
             if rva and size:
                 self.containing(rva, size)
         self.bla_summary = {"level": level, "records": records, "objects": objects,
-                            "object_kinds": kinds, "machine": machine, "seed_sha256": data[40:72].hex()}
+                            "object_kinds": kinds, "machine": machine, "seed_sha256": data[32:64].hex()}
         return data[:end]
 
 
@@ -376,7 +412,8 @@ class Suite:
             args.append("/clang:-flto=thin")
         if guard:
             args.append("/guard:cf")
-        args += ["/link", "/OPT:REF", "/OPT:ICF", "/Brepro", "/DYNAMICBASE", "/NXCOMPAT", *link]
+        args += ["/link", "/OPT:REF", "/OPT:ICF", "/Brepro", "/DYNAMICBASE", "/NXCOMPAT",
+                 "/debug", "/pdb:" + str(output.with_suffix(".pdb")), *link]
         if guard:
             args.append("/guard:cf")
         if config and link_config:
@@ -410,7 +447,9 @@ class Suite:
                 elif feature == "decoy":
                     require(len(DECOY.findall(ir)) == 8 * (level + 1), "Wrong per-module decoy count")
                 else:
-                    require(ir.count("ARKARI-BLA-META-v1") == 1, "Metadata flag did not emit one payload")
+                    require(len(META.findall(ir)) == 1, "Metadata flag did not emit one payload")
+                    require("ARKARI-BLA-META-v1" not in ir and SEED[:16] not in ir,
+                            "Semantic metadata embeds a tool marker or raw seed")
                     require(ir.count("shadow-control") == (3, 6, 10, 16)[level], "Incorrect metadata chaff strength")
                     require(ir.count("api:") == (3, 6, 10, 16)[level], "Independent IR metadata omitted API-name chaff")
                     for marker in ("canary:shadow-evidence-", "diagnostic:route=deferred; state=attested-", ".?AVShadowPolicy_", "RSDS"):
@@ -418,7 +457,7 @@ class Suite:
                 if feature != "decoy":
                     require(not DECOY.search(ir), "An independent feature enabled the decoy graph")
                 if feature != "meta":
-                    require("ARKARI-BLA-META-v1" not in ir, "An independent feature enabled metadata")
+                    require(not META.search(ir), "An independent feature enabled metadata")
 
     def precedence_and_validation(self) -> None:
         config = self.config("x64", "precedence", feature="mba", pe=False,
@@ -473,7 +512,7 @@ class Suite:
         require(self.ir("deterministic-other-seed", config=alternate) != first, "The seed has no effect")
         repeated = self.ir("repeated-ir", config=config, source="deterministic-a.ll", optimize="O0")
         require(set(DECOY.findall(repeated)) == set(DECOY.findall(first)), "Reprocessing duplicated the decoy graph")
-        require(repeated.count("ARKARI-BLA-META-v1") == first.count("ARKARI-BLA-META-v1"), "Reprocessing duplicated metadata")
+        require(len(META.findall(repeated)) == len(META.findall(first)), "Reprocessing duplicated metadata")
 
     def prologue_and_tail(self) -> None:
         config = self.config("x64", "prologue", feature="opaque", pe=False)
@@ -535,8 +574,10 @@ class Suite:
                   extra: tuple | list = (), success: bool = True) -> Path:
         output = self.output / arch / (name + ".exe")
         objects = obj if isinstance(obj, list) else [obj]
+        output.with_suffix(".pdb").unlink(missing_ok=True)
         args = [self.tools["lld-link"], *objects, "/out:" + str(output), "/entry:entry", "/subsystem:console",
                 "/nodefaultlib", "/opt:ref", "/opt:icf", "/brepro", "/dynamicbase", "/nxcompat",
+                "/debug", "/pdb:" + str(output.with_suffix(".pdb")),
                 "/lldmap:" + str(output.with_suffix(".map")), *extra]
         if config:
             args.append("/arkari-cfg:" + str(config))
@@ -558,8 +599,17 @@ class Suite:
             require(pe.directories[1] == (0, 0), "Inert BLA semantic metadata introduced API imports")
             profiles.append(pe.bla_summary)
             second = PE(self.tiny_link(f"pe-{level}-repeat", arch, obj, config=config)).manifest(level, arch)
-            require(first == second, "Fixed-input PE manifest is not deterministic")
+            require(first == second, "Fixed-input PDB audit manifest is not deterministic")
+            no_pdb = self.tiny_link(f"pe-{level}-no-pdb", arch, obj, config=config, extra=("/debug:none",))
+            PE(no_pdb).manifest(None, arch)
+            require(not no_pdb.with_suffix(".pdb").exists(), "BLA forced PDB output")
+            no_pdb_off = self.tiny_link(f"pe-{level}-no-pdb-off", arch, obj, extra=("/debug:none",))
+            PE(no_pdb_off).manifest(None, arch)
+            require(no_pdb.read_bytes() == no_pdb_off.read_bytes(),
+                    "BLA linker option changed PE bytes without PDB output")
         highest = self.config(arch, "pe-highest")
+        self.tiny_link("pdb-stream-conflict", arch, baseline, config=highest,
+                       extra=("/pdbstream:/arkari/bla=" + str(highest),), success=False)
         debug_results = {}
         for name, options in (("plain", None), ("protected", highest)):
             name = "real-pdb-" + name
@@ -732,13 +782,14 @@ class Suite:
                     require(b".?AUSmokeDerived@@" not in data, "Real business RTTI name was not erased")
                     entry["business_rtti_erasure_verified"] = True
                 if new == "meta":
-                    for marker in (b"ARKARI-BLA-META-v1\0", b"canary:shadow-evidence-",
-                                   b"api:kernel32.dll!CreateFileW", b"diagnostic:route=deferred; state=attested-",
+                    for marker in (b"canary:shadow-evidence-", b"api:kernel32.dll!CreateFileW",
+                                   b"diagnostic:route=deferred; state=attested-",
                                    b".?AVShadowPolicy_", b"RSDS"):
                         require(marker in data, "Semantic decoy metadata stopped being plaintext: " + repr(marker))
                     entry["semantic_metadata_plaintext_verified"] = True
                 else:
-                    require(b"ARKARI-BLA-META-v1\0" not in data, "An independent pair unexpectedly enabled semantic metadata")
+                    require(b"canary:shadow-evidence-" not in data,
+                            "An independent pair unexpectedly enabled semantic metadata")
                 entry.update(status="passed", stage="complete")
                 print("PASS " + arch + " compatibility " + pair, flush=True)
             except Exception as error:
