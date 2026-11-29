@@ -148,6 +148,7 @@ class PE:
         directory = optional + (112 if magic == 0x20B else 96)
         self.directories = [struct.unpack_from("<II", self.data, directory + i * 8) for i in range(16)]
         self.dll_characteristics = struct.unpack_from("<H", self.data, optional + 70)[0]
+        self.section_alignment, self.file_alignment = struct.unpack_from("<II", self.data, optional + 32)
         self.sections = []
         table = optional + optional_size
         for i in range(count):
@@ -208,10 +209,43 @@ class PE:
         require(identity == records[0], "PE CodeView identity does not match the real PDB")
         return {"guid_bytes": identity[0].hex(), "age": identity[1], "path": expected_path}
 
+    def helper_section(self, expected: bool | None = None) -> dict | None:
+        sections = [s for s in self.sections if s["name"] == ".tvm0"]
+        require(len(sections) <= 1, f"Duplicate BLA helper code section: {self.path}")
+        if expected is not None:
+            require(bool(sections) == expected, f"Unexpected BLA helper code section presence: {self.path}")
+        if not sections:
+            return None
+        section = sections[0]
+        require(section["flags"] == 0x60000020, "BLA helper section is not ordinary read/execute code")
+        require(0 < section["virtual_size"] <= section["raw_size"], "BLA emitted an empty or truncated helper section")
+        require(self.section_alignment > 0 and section["rva"] % self.section_alignment == 0,
+                "BLA helper section RVA is misaligned")
+        require(self.file_alignment > 0 and section["raw"] % self.file_alignment == 0 and
+                section["raw_size"] % self.file_alignment == 0, "BLA helper section file data is misaligned")
+        raw = section["raw"]
+        path = ("Debug\\" + self.path.name + ".private_dbg").encode("utf-8") + b"\0"
+        header_size = 27 + len(path)
+        require(header_size <= section["virtual_size"], "Truncated BLA code header")
+        require(self.data[raw:raw + 5] == b"!mdb=" and
+                struct.unpack_from("<II", self.data, raw + 5) == (0x16, 0x28), "Invalid BLA code header prefix")
+        require(self.data[raw + 13:raw + 19] == b"!seed=", "Missing BLA code header seed slot")
+        seed = struct.unpack_from("<Q", self.data, raw + 19)[0]
+        require(0 < seed <= 0xFFFFFFFF, "Invalid independently generated code header seed")
+        require(self.data[raw + 27:raw + header_size] == path, "Code header has the wrong private debug filename")
+        self.bla_code_header = {"version": 0x16, "word": 0x28, "seed": seed,
+                                "path": path[:-1].decode("utf-8"), "size": header_size}
+        for index in (3, 5):
+            rva, size = self.directories[index]
+            if rva and size:
+                require(self.containing(rva, size)["name"] != ".tvm0", "PE exception/relocation table moved into helper code")
+        return section
+
     def manifest(self, expected: int | None, arch: str, *, decoys: int | None = None,
                  metadata: bool | int | None = None) -> bytes | None:
+        helper = self.helper_section()
         require(not any(s["name"] == ".enclave" for s in self.sections),
-                f"BLA added a dedicated PE section: {self.path}")
+                f"BLA restored the dedicated PE audit section: {self.path}")
         for marker in (b"ARKBLA01", b"ARKARI-BLA-META-v1", b"__arkari_bla_", SEED.encode()[:16]):
             require(marker not in self.data, f"PE contains BLA audit data or raw seed: {marker!r}")
         pdb_path = self.path.with_suffix(".pdb")
@@ -238,8 +272,11 @@ class PE:
             target = self.containing(rva, size)
             require(not (target["flags"] & 0x80000000), "BLA object points to writable storage")
             if kind == 1:
-                require(target["flags"] & 0x20000000, "BLA decoy does not point to executable code")
+                require(target["name"] == ".tvm0", "BLA decoy does not point to the helper code section")
+                require(helper is not None and rva >= helper["rva"] + self.bla_code_header["size"],
+                        "BLA decoy points into the header instead of helper code")
             if kind == 2:
+                require(not target["flags"] & 0x20000000, "BLA metadata was moved into executable storage")
                 start = self.offset(rva)
                 require(self.data[start:start + len(b"C:\\workspace\\shadow-control\\route_")] ==
                         b"C:\\workspace\\shadow-control\\route_", "BLA metadata index points to the wrong payload")
@@ -396,8 +433,8 @@ class Suite:
 
     @staticmethod
     def absent(ir: str) -> None:
-        require("__arkari_bla_" not in ir and "arkari.bla." not in ir and not MBA.search(ir) and not OPAQUE.search(ir),
-                "Disabled BLA options changed IR")
+        require("__arkari_bla_" not in ir and "arkari.bla." not in ir and not MBA.search(ir) and not OPAQUE.search(ir)
+                and 'section ".tvm0"' not in ir, "Disabled BLA options changed IR")
 
     def compile(self, name: str, sources: list[str], arch: str, *, config: Path | None = None,
                 link_config: bool = True, extra: tuple | list = (), lto: bool = False,
@@ -434,6 +471,11 @@ class Suite:
             for level in range(4):
                 config = self.config("x64", f"{feature}-{level}", level=level, feature=feature, pe=False)
                 ir = self.ir(f"ir-{feature}-{level}", config=config)
+                helpers = re.findall(r'^define\b[^\n]*@"?__arkari_bla_[^\n]*', ir, re.M)
+                require(bool(helpers) == (feature in ("opaque", "decoy")), "Unexpected BLA helper generation")
+                require(all('section ".tvm0"' in helper for helper in helpers), "BLA helper IR lost its code section")
+                if not helpers:
+                    require('section ".tvm0"' not in ir, "BLA created a helper section without helper functions")
                 if feature == "mba":
                     require(MBA.search(ir) is not None, "MBA flag did not transform an instruction")
                     require(len(re.findall(r'^\s*%[^\n]*=', ir, re.M)) > len(re.findall(r'^\s*%[^\n]*=', baseline, re.M)),
@@ -573,11 +615,12 @@ class Suite:
     def tiny_link(self, name: str, arch: str, obj: Path | list[Path], *, config: Path | None = None,
                   extra: tuple | list = (), success: bool = True) -> Path:
         output = self.output / arch / (name + ".exe")
+        output.parent.mkdir(parents=True, exist_ok=True)
         objects = obj if isinstance(obj, list) else [obj]
         output.with_suffix(".pdb").unlink(missing_ok=True)
         args = [self.tools["lld-link"], *objects, "/out:" + str(output), "/entry:entry", "/subsystem:console",
                 "/nodefaultlib", "/opt:ref", "/opt:icf", "/brepro", "/dynamicbase", "/nxcompat",
-                "/debug", "/pdb:" + str(output.with_suffix(".pdb")),
+                "/debug", "/pdb:" + str(output.with_suffix(".pdb")), "/pdbaltpath:" + output.with_suffix(".pdb").name,
                 "/lldmap:" + str(output.with_suffix(".map")), *extra]
         if config:
             args.append("/arkari-cfg:" + str(config))
@@ -587,8 +630,16 @@ class Suite:
     def coff_and_pe(self, arch: str) -> dict:
         profiles = []
         baseline = self.tiny_object("plain", arch, None)
-        PE(self.tiny_link("plain", arch, baseline)).manifest(None, arch)
+        plain = PE(self.tiny_link("plain", arch, baseline))
+        plain.manifest(None, arch)
+        plain.helper_section(False)
         PE(self.tiny_link("pe-level-only", arch, baseline, extra=("/arkari-bla-pe-level:3",))).manifest(None, arch)
+        for feature in ("mba", "opaque", "meta"):
+            config = self.config(arch, "section-" + feature, feature=feature)
+            obj = self.tiny_object("section-" + feature, arch, config)
+            image = PE(self.tiny_link("section-" + feature, arch, obj, config=config))
+            image.manifest(3, arch, decoys=0, metadata=feature == "meta")
+            image.helper_section(feature == "opaque")
         for level in range(4):
             config = self.config(arch, f"pe-{level}", level=level)
             obj = self.tiny_object(f"coff-{level}", arch, config)
@@ -598,12 +649,15 @@ class Suite:
             first = pe.manifest(level, arch, decoys=8 * (level + 1), metadata=True)
             require(pe.directories[1] == (0, 0), "Inert BLA semantic metadata introduced API imports")
             profiles.append(pe.bla_summary)
-            second = PE(self.tiny_link(f"pe-{level}-repeat", arch, obj, config=config)).manifest(level, arch)
+            # 私有头包含输出文件名，对照构建保持相同 basename。
+            repeated = PE(self.tiny_link(f"repeat/pe-{level}", arch, obj, config=config))
+            second = repeated.manifest(level, arch)
             require(first == second, "Fixed-input PDB audit manifest is not deterministic")
+            require(pe.bla_code_header == repeated.bla_code_header, "Fixed-input cosmetic header is not deterministic")
             no_pdb = self.tiny_link(f"pe-{level}-no-pdb", arch, obj, config=config, extra=("/debug:none",))
             PE(no_pdb).manifest(None, arch)
             require(not no_pdb.with_suffix(".pdb").exists(), "BLA forced PDB output")
-            no_pdb_off = self.tiny_link(f"pe-{level}-no-pdb-off", arch, obj, extra=("/debug:none",))
+            no_pdb_off = self.tiny_link(f"no-audit/pe-{level}-no-pdb", arch, obj, extra=("/debug:none",))
             PE(no_pdb_off).manifest(None, arch)
             require(no_pdb.read_bytes() == no_pdb_off.read_bytes(),
                     "BLA linker option changed PE bytes without PDB output")
@@ -622,7 +676,9 @@ class Suite:
             self.command(name + "-debug-directory", [self.tools["llvm-readobj"], "--coff-debug-directory", image.path], arch)
         protected_object = self.tiny_object("ir-only", arch, highest)
         ir_only = self.tiny_link("ir-does-not-enable-linker", arch, protected_object)
-        PE(ir_only).manifest(None, arch)
+        ir_only_image = PE(ir_only)
+        ir_only_image.manifest(None, arch)
+        ir_only_image.helper_section(True)
         link_map = ir_only.with_suffix(".map").read_text(encoding="utf-8", errors="replace")
         require(len(set(re.findall(r'__arkari_bla_decoy_[A-Za-z0-9_.$]+', link_map))) == 32,
                 "IR-only decoys were removed by GC/ICF when PE protection was disabled")
@@ -632,6 +688,7 @@ class Suite:
                           extra=("/arkari-bla-pe:no",))).manifest(None, arch)
         pe_only = PE(self.tiny_link("pe-only", arch, baseline, config=highest))
         pe_only.manifest(3, arch, decoys=0, metadata=False)
+        pe_only.helper_section(False)
         disabled = self.config(arch, "pe-disabled", feature=None, pe=False)
         PE(self.tiny_link("pe-cli-overrides-json", arch, baseline, config=disabled,
                           extra=("/arkari-bla-pe", "/arkari-bla-pe-level:2"))).manifest(2, arch, decoys=0, metadata=False)
