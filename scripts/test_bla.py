@@ -175,17 +175,38 @@ class PE:
         require(identity == records[0], "PE CodeView identity does not match the real PDB")
         return {"guid_bytes": identity[0].hex(), "age": identity[1], "path": expected_path}
 
+    def tvm_prefix(self, data: bytes) -> int:
+        require(data[:19] == b"!mdb=" + struct.pack("<II", 0x16, 0x28) + b"!seed=",
+                f"Invalid TVM-style prefix fields: {self.path}")
+        seed = struct.unpack_from("<Q", data, 19)[0]
+        require(0 < seed <= 0xFFFFFFFF, "Cosmetic seed is not a non-zero, zero-extended i32")
+        private_path = ("Debug\\" + self.path.name + ".private_dbg").encode("utf-8")
+        start = 27
+        end = start + len(private_path)
+        require(data[start:end] == private_path, "Cosmetic debug filename was truncated or not replaced")
+        body_end = end + 190
+        require(hashlib.sha256(data[end:body_end]).hexdigest() ==
+                "74c4543c88651c419f0413013545c2bb6f705a8723fb2079e4e15093144de4b9",
+                "The observed 256-byte TVM template body was changed")
+        length = (max(256, body_end) + 15) & ~15
+        require(data[body_end:length] == bytes(length - body_end), "Non-zero TVM prefix padding")
+        require(data[length:length + 8] == b"CORTEX01", "Cortex header does not immediately follow the prefix")
+        self.bla_prefix = {"size": length, "seed": seed, "private_debug_path": private_path.decode("utf-8")}
+        return length
+
     def manifest(self, expected: int | None, arch: str, *, decoys: int | None = None,
                  metadata: bool | int | None = None) -> bytes | None:
-        sections = [s for s in self.sections if s["name"] == ".cortex"]
+        sections = [s for s in self.sections if s["name"] == ".tvm0"]
         if expected is None:
-            require(not sections, f"Disabled PE protection emitted .cortex: {self.path}")
+            require(not sections, f"Disabled PE protection emitted .tvm0: {self.path}")
             return None
-        require(len(sections) == 1, f"Expected one .cortex section: {self.path}")
+        require(len(sections) == 1, f"Expected one .tvm0 section: {self.path}")
         section = sections[0]
-        require(section["flags"] == 0x40000040, f".cortex is not read-only initialized data: {self.path}")
+        require(section["flags"] == 0x40000040, f".tvm0 is not read-only initialised data: {self.path}")
         require(self.dll_characteristics & 0x140 == 0x140, "PE protection disabled ASLR or NX compatibility")
         data = self.data[section["raw"]:section["raw"] + section["raw_size"]]
+        prefix = self.tvm_prefix(data)
+        data = data[prefix:]
         require(data[:8] == b"CORTEX01", f"Invalid BLA manifest magic: {self.path}")
         version, header, record_size, records, object_size, objects, level, machine = struct.unpack_from("<8I", data, 8)
         require((version, header, record_size, object_size) == (1, 80, 128, 32), "Invalid BLA manifest layout")
@@ -194,7 +215,7 @@ class PE:
         record_offset, object_offset = struct.unpack_from("<II", data, 72)
         require(record_offset == 80 and object_offset == 80 + records * 128, "Invalid BLA manifest offsets")
         end = object_offset + objects * 32
-        require(end <= section["virtual_size"] and end <= len(data), "Truncated BLA manifest")
+        require(prefix + end <= section["virtual_size"] and end <= len(data), "Truncated BLA manifest")
         kinds = {1: 0, 2: 0, 3: 0}
         entries = []
         for i in range(objects):
@@ -233,7 +254,8 @@ class PE:
             if rva and size:
                 self.containing(rva, size)
         self.bla_summary = {"level": level, "records": records, "objects": objects,
-                            "object_kinds": kinds, "machine": machine, "seed_sha256": data[40:72].hex()}
+                            "object_kinds": kinds, "machine": machine, "seed_sha256": data[40:72].hex(),
+                            "prefix": self.bla_prefix}
         return data[:end]
 
 
@@ -582,6 +604,33 @@ class Suite:
                           extra=("/arkari-bla-pe:no",))).manifest(None, arch)
         pe_only = PE(self.tiny_link("pe-only", arch, baseline, config=highest))
         pe_only.manifest(3, arch, decoys=0, metadata=False)
+        cosmetic_seed = PE(self.tiny_link("pe-cosmetic-seed", arch, baseline, config=highest))
+        original = cosmetic_seed.manifest(3, arch, decoys=0, metadata=False)
+        other_seed = self.config(arch, "pe-other-seed", seed="DifferentProtectionSeed0123456789")
+        changed = PE(self.tiny_link("pe-cosmetic-seed", arch, baseline, config=other_seed))
+        replacement = changed.manifest(3, arch, decoys=0, metadata=False)
+        require(changed.bla_prefix == cosmetic_seed.bla_prefix,
+                "Cosmetic seed depends on the configured protection seed")
+        require(original != replacement, "Configured protection seed did not change the real manifest")
+        long_name = "pe-private-name-" + "long" * 24
+        long_image = PE(self.tiny_link(long_name, arch, baseline, config=highest))
+        long_image.manifest(3, arch, decoys=0, metadata=False)
+        require(long_image.bla_prefix["size"] > 256, "Long debug filename did not expand the prefix")
+        spaced = PE(self.tiny_link("pe private filename", arch, baseline, config=highest))
+        spaced.manifest(3, arch, decoys=0, metadata=False)
+        for index, option in enumerate(("/merge:.tvm0=.rdata", "/merge:.rdata=.tvm0",
+                                        "/section:.tvm0,RW", "/section:.tvm0,ER", "/discard-section:.tvm0")):
+            self.tiny_link("invalid-pe-section-" + str(index), arch, baseline, config=highest,
+                           extra=(option,), success=False)
+        readonly = PE(self.tiny_link("pe-readonly-section", arch, baseline, config=highest,
+                                     extra=("/section:.tvm0,R",)))
+        readonly.manifest(3, arch, decoys=0, metadata=False)
+        reserved = self.tiny_object("coff-reserved-section", arch, None, source="bla-reserved.c")
+        self.tiny_link("invalid-pe-reserved-section", arch, reserved, config=highest, success=False)
+        foreign = PE(self.tiny_link("pe-unmodified-reserved-section", arch, reserved))
+        section = next(s for s in foreign.sections if s["name"] == ".tvm0")
+        require(foreign.data[section["raw"]:section["raw"] + 4] == struct.pack("<I", 1),
+                "Disabled PE protection altered an unrelated .tvm0 input")
         disabled = self.config(arch, "pe-disabled", feature=None, pe=False)
         PE(self.tiny_link("pe-cli-overrides-json", arch, baseline, config=disabled,
                           extra=("/arkari-bla-pe", "/arkari-bla-pe-level:2"))).manifest(2, arch, decoys=0, metadata=False)
